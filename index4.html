@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Consent-based Keystroke Recorder (For Authorized Testing)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: Inter, “Segoe UI”, Arial; margin: 20px; background: #f4f7fb; color: #111; }
+    .card { max-width: 900px; margin: 0 auto; background: #fff; padding: 18px; border-radius: 10px; box-shadow: 0 6px 24px rgba(10,20,30,0.08); }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    button { padding: 8px 12px; border-radius: 8px; border: 0; background: #0069ff; color: #fff; cursor: pointer; }
+    button.secondary { background: #e6eefc; color: #123; }
+    .muted { color: #5b6b78; font-size: 13px; }
+    textarea { width: 100%; height: 150px; border-radius: 8px; border: 1px solid #ddd; padding: 10px; font-family: monospace; resize: vertical; }
+    .status { display: inline-flex; align-items: center; gap: 8px; margin-left: 10px; }
+    .dot { width: 12px; height: 12px; border-radius: 50%; background: #bbb; }
+    .dot.recording { background: #e02; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th, td { padding: 6px; border-bottom: 1px solid #eee; text-align: left; font-size: 13px; }
+    .small { font-size: 12px; color: #556; }
+    .top-row { display: flex; justify-content: space-between; align-items: center; }
+    .config { margin: 12px 0; padding: 10px; border-radius: 8px; border: 1px solid #eef; background: #fbfcff; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="top-row">
+      <h2>Consent-based Keystroke Recorder — Authorized Testing Only</h2>
+      <div class="status">
+        <div class="dot" id="dot"></div>
+        <div id="recLabel" class="small">Not recording</div>
+      </div>
+    </div>
+
+    <p class="muted">
+      Use this for usability tests, typing studies, or authorized internship tasks only. It records <em>metadata</em> (timestamp, key, code, modifiers, focused element tag/id/class). 
+      <strong>It will not log input field values or password contents.</strong> Always obtain written consent from the test subject.
+    </p>
+
+    <div class="config">
+      <label><input id="consent" type="checkbox"> I confirm I have explicit consent to record keystrokes for this session</label>
+      <div style="margin-top:8px">
+        <label class="small">Exclude selectors (comma-separated):</label><br>
+        <input id="excludeSelectors"
+               style="width:100%; padding:8px; border-radius:6px; border:1px solid #ccc"
+               value="input[type=password], input.secret, textarea, [contenteditable]" />
+      </div>
+    </div>
+
+    <div class="controls">
+      <button id="startBtn">Start recording</button>
+      <button id="stopBtn" class="secondary" disabled>Stop</button>
+      <button id="clearBtn" class="secondary">Clear log</button>
+      <button id="downloadJSON" class="secondary">Export JSON</button>
+      <button id="downloadCSV" class="secondary">Export CSV</button>
+      <div style="margin-left:auto" class="small">
+        Keystrokes recorded: <span id="count">0</span>
+      </div>
+    </div>
+
+    <div style="display:flex; gap:12px; align-items:flex-start;">
+      <div style="flex:1;">
+        <label class="small">Log (metadata only)</label>
+        <textarea id="logArea" readonly placeholder="Keystroke metadata will appear here..."></textarea>
+      </div>
+      <div style="width:280px;">
+        <label class="small">Session Analytics</label>
+        <div style="background:#fff; border:1px solid #eef; padding:10px; border-radius:8px;">
+          <div class="small">Duration: <span id="duration">00:00</span></div>
+          <div class="small">Keystrokes/min (approx): <span id="kpm">0</span></div>
+          <div style="margin-top:8px"><strong>Top keys</strong>
+            <table id="topKeys">
+              <thead><tr><th>Key</th><th>Count</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <div style="margin-top:10px" class="small muted">
+          Safety notes: The page stops logging if it loses focus. The exported files are downloaded locally; there is no network upload.
+        </div>
+      </div>
+    </div>
+
+    <hr style="margin-top:14px">
+    <div class="muted small">
+      <strong>Internship/report tip:</strong> include test description, consent statement, test duration, key summary statistics, and screenshots of the tool UI. Save exported logs as evidence.
+    </div>
+  </div>
+  <script>
+  (function() {
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const downloadJSON = document.getElementById('downloadJSON');
+    const downloadCSV = document.getElementById('downloadCSV');
+    const logArea = document.getElementById('logArea');
+    const consentCheckbox = document.getElementById('consent');
+    const excludeSelectorsInput = document.getElementById('excludeSelectors');
+    const dot = document.getElementById('dot');
+    const recLabel = document.getElementById('recLabel');
+    const countSpan = document.getElementById('count');
+    const durationSpan = document.getElementById('duration');
+    const kpmSpan = document.getElementById('kpm');
+    const topKeysTbody = document.querySelector('#topKeys tbody');
+
+    let isRecording = false;
+    let events = [];
+    let counts = {};
+    let startTime = null;
+    let timerInterval = null;
+
+    function sanitizeSelectorList(s) {
+      return s.split(',')
+              .map(x => x.trim())
+              .filter(Boolean);
+    }
+
+    function excludedElement(el) {
+      const selectors = sanitizeSelectorList(excludeSelectorsInput.value);
+      if (selectors.length === 0) return false;
+      try {
+        return selectors.some(sel => el.matches && el.matches(sel));
+      } catch (err) {
+        return false;
+      }
+    }
+
+    function nowISO() {
+      return new Date().toISOString();
+    }
+
+    function formatEntry(e) {
+      const target = e.target || document.activeElement;
+      return {
+        ts: nowISO(),
+        key: e.key,
+        code: e.code,
+        ctrl: !!e.ctrlKey,
+        alt: !!e.altKey,
+        meta: !!e.metaKey,
+        shift: !!e.shiftKey,
+        targetTag: target && target.tagName,
+        targetId: target && target.id || null,
+        targetClasses: target && target.className ? String(target.className) : null,
+        pageX: e.pageX != null ? e.pageX : null,
+        pageY: e.pageY != null ? e.pageY : null
+      };
+    }
+
+    function pushEvent(obj) {
+      events.push(obj);
+      countSpan.textContent = events.length.toString();
+      logArea.value += JSON.stringify(obj) + "\n";
+      logArea.scrollTop = logArea.scrollHeight;
+
+      const k = obj.key;
+      counts[k] = (counts[k] || 0) + 1;
+      updateTopKeys();
+    }
+
+    function updateTopKeys() {
+      const arr = Object.entries(counts)
+                        .sort((a, b) => b[1] - a[1])
+                        .slice(0, 8);
+      topKeysTbody.innerHTML = '';
+      arr.forEach(([k, c]) => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${k}</td><td>${c}</td>`;
+        topKeysTbody.appendChild(tr);
+      });
+
+      if (startTime) {
+        const mins = Math.max((Date.now() - startTime) / 60000, 0.0001);
+        const kpm = Math.round(events.length / mins);
+        kpmSpan.textContent = isFinite(kpm) ? kpm.toString() : "0";
+      } else {
+        kpmSpan.textContent = "0";
+      }
+    }
+
+    function updateDuration() {
+      if (!startTime) {
+        durationSpan.textContent = "00:00";
+        return;
+      }
+      const elapsed = Math.floor((Date.now() - startTime) / 1000);
+      const mm = String(Math.floor(elapsed / 60)).padStart(2, '0');
+      const ss = String(elapsed % 60).padStart(2, '0');
+      durationSpan.textContent = `${mm}:${ss}`;
+      updateTopKeys();
+    }
+
+    function onKey(e) {
+      if (!isRecording) return;
+      const target = e.target || document.activeElement;
+      if (target && excludedElement(target)) return;
+      const entry = formatEntry(e);
+      pushEvent(entry);
+    }
+
+    startBtn.addEventListener('click', () => {
+      if (!consentCheckbox.checked) {
+        alert('You must confirm explicit consent before recording.');
+        return;
+      }
+      if (isRecording) return;
+
+      isRecording = true;
+      events = [];
+      counts = {};
+      logArea.value = '';
+      countSpan.textContent = "0";
+      startTime = Date.now();
+      timerInterval = setInterval(updateDuration, 1000);
+      window.addEventListener('keydown', onKey, true);
+
+      dot.classList.add('recording');
+      recLabel.textContent = 'Recording (page must be focused)';
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+    });
+
+    stopBtn.addEventListener('click', () => {
+      if (!isRecording) return;
+
+      isRecording = false;
+      window.removeEventListener('keydown', onKey, true);
+      clearInterval(timerInterval);
+      timerInterval = null;
+      dot.classList.remove('recording');
+      recLabel.textContent = 'Not recording';
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      updateDuration();
+    });
+
+    window.addEventListener('blur', () => {
+      if (isRecording) {
+        isRecording = false;
+        window.removeEventListener('keydown', onKey, true);
+        clearInterval(timerInterval);
+        timerInterval = null;
+        dot.classList.remove('recording');
+        recLabel.textContent = 'Not recording (page lost focus)';
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        logArea.value += "\n[Recording auto-stopped: page lost focus]\n";
+      }
+    });
+
+    clearBtn.addEventListener('click', () => {
+      if (!confirm('Clear current session log?')) return;
+      events = [];
+      counts = {};
+      logArea.value = '';
+      countSpan.textContent = "0";
+      topKeysTbody.innerHTML = '';
+      kpmSpan.textContent = "0";
+      durationSpan.textContent = "00:00";
+    });
+
+    function download(filename, dataStr, mime = 'application/json') {
+      const blob = new Blob([dataStr], { type: `${mime};charset=utf-8` });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    downloadJSON.addEventListener('click', () => {
+      if (events.length === 0) {
+        alert('No events to export');
+        return;
+      }
+      const meta = {
+        exportedAt: nowISO(),
+        durationSec: Math.floor((Date.now() - startTime) / 1000),
+        eventsCount: events.length
+      };
+      const payload = { meta, events };
+      download(`keystroke_session_${Date.now()}.json`, JSON.stringify(payload, null, 2), 'application/json');
+    });
+
+    downloadCSV.addEventListener('click', () => {
+      if (events.length === 0) {
+        alert('No events to export');
+        return;
+      }
+      const hdr = [
+        'ts','key','code','ctrl','alt','meta','shift',
+        'targetTag','targetId','targetClasses','pageX','pageY'
+      ];
+      const rows = events.map(ev => hdr.map(h => {
+        let v = (ev[h] === null || ev[h] === undefined) ? '' : String(ev[h]);
+        if (v.includes('"') || v.includes(',') || v.includes('\n')) {
+          v = `"${v.replace(/"/g, '""')}"`;
+        }
+        return v;
+      }).join(','));
+      const csv = hdr.join(',') + "\n" + rows.join("\n");
+      download(`keystroke_session_${Date.now()}.csv`, csv, 'text/csv');
+    });
+
+    // Initialize UI state
+    stopBtn.disabled = true;
+    durationSpan.textContent = "00:00";
+  })();
+  </script>
+</body>
+</html>
